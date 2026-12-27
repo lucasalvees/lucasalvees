@@ -16,7 +16,7 @@ USER_NAME = os.environ.get('USER_NAME') or 'lucasalvees'
 BIRTHDAY = datetime.datetime(1999, 11, 27)
 DARK_SVG = 'assets/neofetch-dark.svg'
 LIGHT_SVG = 'assets/neofetch-light.svg'
-QUERY_COUNT = {'user_getter': 0, 'follower_getter': 0, 'graph_repos_stars': 0, 'recursive_loc': 0, 'graph_commits': 0, 'loc_query': 0}
+QUERY_COUNT = {'user_getter': 0, 'follower_getter': 0, 'stars_counter': 0, 'graph_repos_stars': 0, 'recursive_loc': 0, 'graph_commits': 0, 'loc_query': 0}
 
 
 def daily_readme(birthday):
@@ -46,6 +46,9 @@ def simple_request(func_name, query, variables):
     """
     request = requests.post('https://api.github.com/graphql', json={'query': query, 'variables': variables}, headers=HEADERS)
     if request.status_code == 200:
+        payload = request.json()
+        if payload.get('errors'):
+            raise Exception(func_name, ' GraphQL errors:', payload['errors'], QUERY_COUNT)
         return request
     raise Exception(func_name, ' has failed with a', request.status_code, request.text, QUERY_COUNT)
 
@@ -72,38 +75,22 @@ def graph_commits(start_date, end_date):
 
 def graph_repos_stars(count_type, owner_affiliation, cursor=None, add_loc=0, del_loc=0):
     """
-    Uses GitHub's GraphQL v4 API to return my total repository, star, or lines of code count.
+    Returns my total repository count (GraphQL) or star count (REST, no Starring permission needed).
     """
+    if count_type == 'stars':
+        return stars_counter()
     query_count('graph_repos_stars')
     query = '''
-    query ($owner_affiliation: [RepositoryAffiliation], $login: String!, $cursor: String) {
+    query ($owner_affiliation: [RepositoryAffiliation], $login: String!) {
         user(login: $login) {
-            repositories(first: 100, after: $cursor, ownerAffiliations: $owner_affiliation) {
+            repositories(ownerAffiliations: $owner_affiliation) {
                 totalCount
-                edges {
-                    node {
-                        ... on Repository {
-                            nameWithOwner
-                            stargazers {
-                                totalCount
-                            }
-                        }
-                    }
-                }
-                pageInfo {
-                    endCursor
-                    hasNextPage
-                }
             }
         }
     }'''
-    variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME, 'cursor': cursor}
+    variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME}
     request = simple_request(graph_repos_stars.__name__, query, variables)
-    if request.status_code == 200:
-        if count_type == 'repos':
-            return request.json()['data']['user']['repositories']['totalCount']
-        elif count_type == 'stars':
-            return stars_counter(request.json()['data']['user']['repositories']['edges'])
+    return request.json()['data']['user']['repositories']['totalCount']
 
 
 def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, deletion_total=0, my_commits=0, cursor=None):
@@ -289,13 +276,27 @@ def force_close_file(data, cache_comment):
     print('There was an error while writing to the cache file. The file,', filename, 'has had the partial data saved and closed.')
 
 
-def stars_counter(data):
+def stars_counter():
     """
-    Count total stars in repositories owned by me
+    Count total stars in repositories owned by me via REST
+    (works with a fine-grained token without the account Starring permission).
     """
+    query_count('stars_counter')
     total_stars = 0
-    for node in data:
-        total_stars += node['node']['stargazers']['totalCount']
+    page = 1
+    while True:
+        response = requests.get(
+            f'https://api.github.com/user/repos?affiliation=owner&per_page=100&page={page}',
+            headers=HEADERS,
+        )
+        if response.status_code != 200:
+            raise Exception('stars_counter failed with', response.status_code, response.text)
+        repos = response.json()
+        for repo in repos:
+            total_stars += int(repo.get('stargazers_count') or 0)
+        if len(repos) < 100:
+            break
+        page += 1
     return total_stars
 
 
@@ -412,19 +413,14 @@ def user_getter(username):
 
 def follower_getter(username):
     """
-    Returns the number of followers of the user
+    Returns the number of followers of the user via REST
+    (works with a fine-grained token without the account Followers permission).
     """
     query_count('follower_getter')
-    query = '''
-    query($login: String!){
-        user(login: $login) {
-            followers {
-                totalCount
-            }
-        }
-    }'''
-    request = simple_request(follower_getter.__name__, query, {'login': username})
-    return int(request.json()['data']['user']['followers']['totalCount'])
+    response = requests.get(f'https://api.github.com/users/{username}', headers=HEADERS)
+    if response.status_code != 200:
+        raise Exception('follower_getter failed with', response.status_code, response.text)
+    return int(response.json()['followers'])
 
 
 def query_count(funct_id):
